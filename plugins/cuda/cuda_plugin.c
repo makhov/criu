@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
 
 #ifdef LOG_PREFIX
 #undef LOG_PREFIX
@@ -318,6 +320,45 @@ static int cuda_plugin_resume_devices_late(int pid)
 	return active_backend->resume_devices_late(pid, &restore_device_map);
 }
 CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__RESUME_DEVICES_LATE, cuda_plugin_resume_devices_late)
+
+/* An NVIDIA character device a task still holds after CHECKPOINT_DEVICES.
+ *
+ * cuCheckpointProcessCheckpoint() releases the device files of the context it
+ * checkpoints, so normally none are left and CRIU never asks about them. A task
+ * that inherited one across fork() keeps its copy, and its CUDA context was
+ * built on that inherited handle: the driver still needs it at restore, but the
+ * identity of the handle cannot be rebuilt from a path. Reopening the device
+ * O_RDWR lets the restore succeed while the task computes subtly different
+ * results; reopening it O_PATH fails the restore outright. Neither is a fix, so
+ * say precisely what is wrong instead of letting CRIU report an opaque
+ * "Can't dump file N of that type (chr 195:255)".
+ */
+#define NVIDIA_CHRDEV_MAJOR 195
+
+static int cuda_plugin_dump_file(int fd, int id)
+{
+	char link[PATH_MAX], path[PATH_MAX];
+	struct stat st;
+	int len;
+
+	if (fstat(fd, &st) < 0) {
+		pr_perror("Unable to stat external file %d", fd);
+		return -ENOTSUP;
+	}
+	if (!S_ISCHR(st.st_mode) || major(st.st_rdev) != NVIDIA_CHRDEV_MAJOR)
+		return -ENOTSUP;        /* not an NVIDIA device: not ours */
+
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+	len = readlink(link, path, sizeof(path) - 1);
+	path[len < 0 ? 0 : len] = 0;
+
+	pr_err("Task holds NVIDIA device %s (%d:%d) that the CUDA checkpoint did not release: it was inherited across fork() and the driver releases only the handles of the context it checkpoints.\n",
+	       len > 0 ? path : "/dev/nvidia*", major(st.st_rdev), minor(st.st_rdev));
+	pr_err("Run the GPU task so each process opens its own handle instead of forking after CUDA init (for vLLM: VLLM_WORKER_MULTIPROC_METHOD=spawn), then checkpoint it again.\n");
+
+	return -ENOTSUP;
+}
+CR_PLUGIN_REGISTER_HOOK(CR_PLUGIN_HOOK__DUMP_EXT_FILE, cuda_plugin_dump_file)
 
 static int cuda_plugin_restore_init(void)
 {
